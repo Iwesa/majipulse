@@ -22,7 +22,8 @@ vi.mock('firebase/ai', async (importOriginal) => {
   }
 })
 
-const { CLOUD_MODEL, ON_DEVICE_MODEL, createFirebaseIncidentExtractor, extractionResponseSchema } = await import('./firebaseExtractor')
+const { CLOUD_MODEL, ON_DEVICE_MODEL, createFirebaseIncidentExtractor, extractionResponseSchema, onDeviceResponseSchema } = await import('./firebaseExtractor')
+const { AIError } = await import('firebase/ai')
 
 const APP = {} as FirebaseApp
 const NOW = new Date('2026-03-20T12:00:00Z')
@@ -62,7 +63,13 @@ describe('model configuration (design 5A, docs/ai-logic-notes.md)', () => {
           model: CLOUD_MODEL,
           generationConfig: { responseMimeType: 'application/json', responseSchema: extractionResponseSchema },
         },
-        onDeviceParams: { promptOptions: { responseConstraint: extractionResponseSchema } },
+        onDeviceParams: {
+          createOptions: {
+            expectedInputs: [{ type: 'text', languages: ['en'] }],
+            expectedOutputs: [{ type: 'text', languages: ['en'] }],
+          },
+          promptOptions: { responseConstraint: onDeviceResponseSchema },
+        },
       },
     ])
     expect(sdk.initializeDeviceModel).toHaveBeenCalledOnce()
@@ -143,20 +150,44 @@ describe('results', () => {
 })
 
 describe('failures never throw (R4.7)', () => {
-  it('SDK error while online -> unavailable', async () => {
-    sdk.generateContent.mockRejectedValueOnce(new Error('fetch-error'))
+  const cloudError = () => new AIError('fetch-error', 'fictional cloud failure')
+
+  it('cloud error while online -> unavailable, with no second request', async () => {
+    sdk.generateContent.mockRejectedValueOnce(cloudError())
     expect(await extractor().extract(INPUT)).toEqual({ ok: false, reason: 'unavailable' })
+    expect(sdk.generateContent).toHaveBeenCalledOnce()
   })
 
-  it('SDK error while offline -> offline', async () => {
+  it('cloud error while offline -> offline', async () => {
     online = false
-    sdk.generateContent.mockRejectedValueOnce(new Error('fetch-error'))
+    sdk.generateContent.mockRejectedValueOnce(cloudError())
     expect(await extractor().extract(INPUT)).toEqual({ ok: false, reason: 'offline' })
   })
 
-  it('initializeDeviceModel failing -> unavailable', async () => {
+  it('an on-device failure is retried once with the cloud-only model', async () => {
+    sdk.generateContent.mockRejectedValueOnce(new Error('NotSupportedError'))
+    respond(JSON.stringify(OUTPUT), 'in_cloud')
+    expect(await extractor().extract(INPUT)).toMatchObject({ ok: true, suggestion: { inferenceSource: 'in_cloud', model: CLOUD_MODEL } })
+    expect(sdk.modelParams).toHaveLength(2)
+    expect(sdk.modelParams[1]).toMatchObject({ mode: 'only_in_cloud', inCloudParams: { model: CLOUD_MODEL } })
+  })
+
+  it('does not wait for a model download that is still running', async () => {
+    sdk.initializeDeviceModel.mockImplementationOnce(() => new Promise<undefined>(() => undefined))
+    respond(JSON.stringify(OUTPUT), 'in_cloud')
+    expect(await extractor().extract(INPUT)).toMatchObject({ ok: true })
+  })
+
+  it('a failed model download does not block suggestions', async () => {
     sdk.initializeDeviceModel.mockRejectedValueOnce(new Error('download failed'))
-    expect(await extractor().extract(INPUT)).toEqual({ ok: false, reason: 'unavailable' })
+    respond(JSON.stringify(OUTPUT), 'in_cloud')
+    expect(await extractor().extract(INPUT)).toMatchObject({ ok: true })
+  })
+
+  it('the on-device schema allows null in standard JSON Schema', () => {
+    for (const field of Object.values(onDeviceResponseSchema.properties)) expect(field.type).toContain('null')
+    expect(onDeviceResponseSchema.properties.severity.enum).toContain(null)
+    expect(JSON.stringify(onDeviceResponseSchema)).not.toContain('nullable')
   })
 
   it('no answer within the timeout -> timeout, and the request is aborted', async () => {

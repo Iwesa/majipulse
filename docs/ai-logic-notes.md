@@ -41,7 +41,9 @@ Both configurations are needed, because the source is decided per request:
 - Cloud: `inCloudParams.generationConfig` with `responseMimeType: 'application/json'`
   and `responseSchema`.
 - On-device (Chrome Prompt API): `onDeviceParams.promptOptions.responseConstraint`.
-  It accepts a `Schema` helper object or a plain JSON schema.
+  MajiPulse passes plain JSON Schema with `null` listed as a type, because the
+  `Schema` helper writes the OpenAPI keyword `nullable`, which JSON Schema
+  does not define.
 
 The JSON comes back as a string from `result.response.text()`. It is still
 untrusted and is parsed and validated with Zod (`src/services/ai/extraction.ts`).
@@ -55,12 +57,14 @@ All object properties are required unless listed in `optionalProperties`.
 - `model.initializeDeviceModel(onDownloadProgress?): Promise<void>`.
 - Must be called on or after a user interaction (button click or key press).
   Without one, a needed download fails.
-- In `PREFER_ON_DEVICE` it does not throw when the Prompt API is missing; it
-  returns at once. If the model is downloadable it starts the download and
-  returns without waiting for it.
+- In `PREFER_ON_DEVICE` it does not throw when the Prompt API is missing. If
+  the model is downloadable or downloading, the promise resolves only when the
+  download ends. Never await it before a request.
 - Requests sent before the device model is available go to the cloud.
-- MajiPulse calls it from the "Send" click handler of the privacy preview,
-  right before `generateContent`.
+- `PREFER_ON_DEVICE` does not retry in the cloud when an on-device request
+  throws. MajiPulse retries once with an `ONLY_IN_CLOUD` model.
+- MajiPulse starts it from the "Send" click handler of the privacy preview,
+  without waiting, right before `generateContent`.
 
 ## Where inference ran
 

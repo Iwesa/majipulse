@@ -3,7 +3,7 @@
  * design 5A, D7). API details: docs/ai-logic-notes.md.
  */
 import type { FirebaseApp } from 'firebase/app'
-import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, InferenceSource, Schema, type GenerativeModel } from 'firebase/ai'
+import { AIError, getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, InferenceSource, Schema, type GenerativeModel } from 'firebase/ai'
 import { incidentTypeSchema, inferenceSourceSchema, severitySchema } from '../../schemas/incident'
 import { validateExtraction } from './extraction'
 import { buildExtractionPrompt } from './prompt'
@@ -15,7 +15,7 @@ export const CLOUD_MODEL = 'gemini-3.5-flash-lite'
 export const ON_DEVICE_MODEL = 'chrome-built-in'
 export const EXTRACTION_TIMEOUT_MS = 15_000
 
-/** Response schema for both the cloud model and the on-device model. All fields required, null when not stated. */
+/** Response schema for the cloud model. All fields required, null when not stated. */
 export const extractionResponseSchema = Schema.object({
   properties: {
     incidentType: Schema.enumString({ enum: [...incidentTypeSchema.options], nullable: true }),
@@ -24,6 +24,33 @@ export const extractionResponseSchema = Schema.object({
     locationNote: Schema.string({ nullable: true, description: 'Words from the report, or null' }),
   },
 })
+
+/**
+ * The same shape for the on-device model, as standard JSON Schema. Chrome's
+ * Prompt API reads JSON Schema, which has no `nullable` keyword (the `Schema`
+ * helper above emits it), so null is listed as a type.
+ */
+export const onDeviceResponseSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['incidentType', 'severity', 'occurredAt', 'locationNote'],
+  properties: {
+    incidentType: { type: ['string', 'null'], enum: [...incidentTypeSchema.options, null] },
+    severity: { type: ['string', 'null'], enum: [...severitySchema.options, null] },
+    occurredAt: { type: ['string', 'null'], description: 'ISO 8601 date-time with offset, or null' },
+    locationNote: { type: ['string', 'null'], description: 'Words from the report, or null' },
+  },
+}
+
+/**
+ * The app sends English text only. The SDK's default also asks for image
+ * input, which can make the on-device model report itself unavailable on a
+ * browser that supports text.
+ */
+const onDeviceCreateOptions = {
+  expectedInputs: [{ type: 'text' as const, languages: ['en'] }],
+  expectedOutputs: [{ type: 'text' as const, languages: ['en'] }],
+}
 
 export interface ExtractorOptions {
   now?: () => Date
@@ -37,19 +64,32 @@ export function createFirebaseIncidentExtractor(app: FirebaseApp, options: Extra
   const now = options.now ?? (() => new Date())
   const timeoutMs = options.timeoutMs ?? EXTRACTION_TIMEOUT_MS
   const isOnline = options.isOnline ?? (() => navigator.onLine)
-  let model: GenerativeModel | null = null
+  let hybridModel: GenerativeModel | null = null
+  let cloudModel: GenerativeModel | null = null
+
+  const ai = () => getAI(app, { backend: new GoogleAIBackend() })
+  const inCloudParams = {
+    model: CLOUD_MODEL,
+    generationConfig: { responseMimeType: 'application/json', responseSchema: extractionResponseSchema },
+  }
 
   // Created on first use, so the app starts even if AI Logic is not set up.
   const getModel = (): GenerativeModel => {
-    model ??= getGenerativeModel(getAI(app, { backend: new GoogleAIBackend() }), {
+    hybridModel ??= getGenerativeModel(ai(), {
       mode: InferenceMode.PREFER_ON_DEVICE,
-      inCloudParams: {
-        model: CLOUD_MODEL,
-        generationConfig: { responseMimeType: 'application/json', responseSchema: extractionResponseSchema },
+      inCloudParams,
+      onDeviceParams: {
+        createOptions: { ...onDeviceCreateOptions },
+        promptOptions: { responseConstraint: onDeviceResponseSchema },
       },
-      onDeviceParams: { promptOptions: { responseConstraint: extractionResponseSchema } },
     })
-    return model
+    return hybridModel
+  }
+
+  /** Used only when the on-device model fails: PREFER_ON_DEVICE does not retry in the cloud. */
+  const getCloudModel = (): GenerativeModel => {
+    cloudModel ??= getGenerativeModel(ai(), { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams })
+    return cloudModel
   }
 
   const failure = (reason: ExtractionFailure): ExtractionResult => ({ ok: false, reason })
@@ -63,10 +103,21 @@ export function createFirebaseIncidentExtractor(app: FirebaseApp, options: Extra
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         const m = getModel()
+        const requestOptions = { timeout: timeoutMs, signal: controller.signal }
         const call = (async () => {
-          // Starts a device model download if one is possible; returns at once otherwise.
-          await m.initializeDeviceModel()
-          return m.generateContent(prompt.text, { timeout: timeoutMs, signal: controller.signal })
+          // Starts a device model download if one is possible. Not awaited: the
+          // SDK resolves only when the download ends, which can take minutes,
+          // and until then PREFER_ON_DEVICE answers from the cloud. Called
+          // here so it still counts as part of the user's click.
+          void m.initializeDeviceModel().catch(() => undefined)
+          try {
+            return await m.generateContent(prompt.text, requestOptions)
+          } catch (error) {
+            // Cloud failures arrive as AIError. Anything else came from the
+            // browser's on-device model, so ask the cloud model once.
+            if (error instanceof AIError || controller.signal.aborted) throw error
+            return getCloudModel().generateContent(prompt.text, requestOptions)
+          }
         })()
         const timeout = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Timeout()), timeoutMs)
