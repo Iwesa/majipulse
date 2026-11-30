@@ -2,7 +2,23 @@
 
 Offline-first, AI-assisted water infrastructure monitoring for community water organizations. Field reporters log water-point incidents with or without a connection, AI suggests structured fields from the description, and administrators and technicians triage incidents, manage maintenance, and review recurring patterns.
 
-All demo data is fictional Kwale County data and is labeled "Demo data (fictional)" in the app.
+## Live Demo & Judge Quickstart
+
+* **Hosted App:** `https://majipulse-4575c.web.app`
+* **Demo Staff Login:** `iwesa254@gmail.com` / `Demo123#`
+* **Organization:** `kwale-water` (Kwale Water Services)
+
+### How to Test Hybrid AI Inference (Firebase AI Logic)
+1. Open the hosted URL in **Google Chrome** (desktop with Gemini Nano enabled for on-device inference, or any standard browser to test automatic cloud Gemini fallback) and sign in with the demo credentials above.
+2. Navigate to **Report Incident** and enter a free-text field report (for example: *"Burst 4-inch PVC distribution pipe near Msambweni junction reported by Juma 0712345678, low pressure across 40 households since 6 AM"*).
+3. Click **AI Assist** to run structured extraction:
+   * **Client-Side Privacy Guardrail (`shared/privacy/redact.ts`):** Strips phone numbers and personal identifiers deterministically *before* any model call.
+   * **Hybrid Inference (`src/services/ai/firebaseExtractor.ts`):** Routes through **Firebase AI Logic**—running on-device via Gemini Nano when available and seamlessly falling back to cloud Gemini—protected by **Firebase App Check**.
+   * **Provenance Transparency (`src/components/incidents/AiProvenance.tsx`):** Displays whether the structured fields were generated on-device or via cloud fallback so field staff can review and confirm before saving.
+4. **Offline-First Sync (`src/services/offline/incidentOutbox.ts`, `src/services/sync/syncEngine.ts`):** Toggle DevTools Network to **Offline**, submit an incident, and restore connectivity to observe automatic outbox replay and conflict resolution against Cloud Firestore.
+
+### Deployment Scope Note
+The live demo runs on the Firebase Spark tier using **Firebase Hosting**, **Cloud Firestore** (`firestore.rules`), **Firebase Authentication**, **Firebase App Check**, and client-side **Firebase AI Logic**. Optional administrative Cloud Functions (`analyzeIncidentPatterns`, `createOrgUser`, `setUserRole`) are included in `functions/src/` for Blaze-tier deployments.
 
 - Spec: `.kiro/specs/majipulse-mvp/` (requirements, design, tasks). Project rules: `.kiro/steering/`.
 - Console setup: [`docs/platform-checklist.md`](docs/platform-checklist.md).

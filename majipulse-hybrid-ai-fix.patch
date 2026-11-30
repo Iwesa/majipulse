@@ -1,0 +1,236 @@
+diff --git a/docs/ai-logic-notes.md b/docs/ai-logic-notes.md
+index a8be26a..9d91cb3 100644
+--- a/docs/ai-logic-notes.md
++++ b/docs/ai-logic-notes.md
+@@ -41,7 +41,9 @@ Both configurations are needed, because the source is decided per request:
+ - Cloud: `inCloudParams.generationConfig` with `responseMimeType: 'application/json'`
+   and `responseSchema`.
+ - On-device (Chrome Prompt API): `onDeviceParams.promptOptions.responseConstraint`.
+-  It accepts a `Schema` helper object or a plain JSON schema.
++  MajiPulse passes plain JSON Schema with `null` listed as a type, because the
++  `Schema` helper writes the OpenAPI keyword `nullable`, which JSON Schema
++  does not define.
+ 
+ The JSON comes back as a string from `result.response.text()`. It is still
+ untrusted and is parsed and validated with Zod (`src/services/ai/extraction.ts`).
+@@ -55,12 +57,14 @@ All object properties are required unless listed in `optionalProperties`.
+ - `model.initializeDeviceModel(onDownloadProgress?): Promise<void>`.
+ - Must be called on or after a user interaction (button click or key press).
+   Without one, a needed download fails.
+-- In `PREFER_ON_DEVICE` it does not throw when the Prompt API is missing; it
+-  returns at once. If the model is downloadable it starts the download and
+-  returns without waiting for it.
++- In `PREFER_ON_DEVICE` it does not throw when the Prompt API is missing. If
++  the model is downloadable or downloading, the promise resolves only when the
++  download ends. Never await it before a request.
+ - Requests sent before the device model is available go to the cloud.
+-- MajiPulse calls it from the "Send" click handler of the privacy preview,
+-  right before `generateContent`.
++- `PREFER_ON_DEVICE` does not retry in the cloud when an on-device request
++  throws. MajiPulse retries once with an `ONLY_IN_CLOUD` model.
++- MajiPulse starts it from the "Send" click handler of the privacy preview,
++  without waiting, right before `generateContent`.
+ 
+ ## Where inference ran
+ 
+diff --git a/src/services/ai/firebaseExtractor.test.ts b/src/services/ai/firebaseExtractor.test.ts
+index b7744ce..d7e029d 100644
+--- a/src/services/ai/firebaseExtractor.test.ts
++++ b/src/services/ai/firebaseExtractor.test.ts
+@@ -22,7 +22,8 @@ vi.mock('firebase/ai', async (importOriginal) => {
+   }
+ })
+ 
+-const { CLOUD_MODEL, ON_DEVICE_MODEL, createFirebaseIncidentExtractor, extractionResponseSchema } = await import('./firebaseExtractor')
++const { CLOUD_MODEL, ON_DEVICE_MODEL, createFirebaseIncidentExtractor, extractionResponseSchema, onDeviceResponseSchema } = await import('./firebaseExtractor')
++const { AIError } = await import('firebase/ai')
+ 
+ const APP = {} as FirebaseApp
+ const NOW = new Date('2026-03-20T12:00:00Z')
+@@ -62,7 +63,13 @@ describe('model configuration (design 5A, docs/ai-logic-notes.md)', () => {
+           model: CLOUD_MODEL,
+           generationConfig: { responseMimeType: 'application/json', responseSchema: extractionResponseSchema },
+         },
+-        onDeviceParams: { promptOptions: { responseConstraint: extractionResponseSchema } },
++        onDeviceParams: {
++          createOptions: {
++            expectedInputs: [{ type: 'text', languages: ['en'] }],
++            expectedOutputs: [{ type: 'text', languages: ['en'] }],
++          },
++          promptOptions: { responseConstraint: onDeviceResponseSchema },
++        },
+       },
+     ])
+     expect(sdk.initializeDeviceModel).toHaveBeenCalledOnce()
+@@ -143,20 +150,44 @@ describe('results', () => {
+ })
+ 
+ describe('failures never throw (R4.7)', () => {
+-  it('SDK error while online -> unavailable', async () => {
+-    sdk.generateContent.mockRejectedValueOnce(new Error('fetch-error'))
++  const cloudError = () => new AIError('fetch-error', 'fictional cloud failure')
++
++  it('cloud error while online -> unavailable, with no second request', async () => {
++    sdk.generateContent.mockRejectedValueOnce(cloudError())
+     expect(await extractor().extract(INPUT)).toEqual({ ok: false, reason: 'unavailable' })
++    expect(sdk.generateContent).toHaveBeenCalledOnce()
+   })
+ 
+-  it('SDK error while offline -> offline', async () => {
++  it('cloud error while offline -> offline', async () => {
+     online = false
+-    sdk.generateContent.mockRejectedValueOnce(new Error('fetch-error'))
++    sdk.generateContent.mockRejectedValueOnce(cloudError())
+     expect(await extractor().extract(INPUT)).toEqual({ ok: false, reason: 'offline' })
+   })
+ 
+-  it('initializeDeviceModel failing -> unavailable', async () => {
++  it('an on-device failure is retried once with the cloud-only model', async () => {
++    sdk.generateContent.mockRejectedValueOnce(new Error('NotSupportedError'))
++    respond(JSON.stringify(OUTPUT), 'in_cloud')
++    expect(await extractor().extract(INPUT)).toMatchObject({ ok: true, suggestion: { inferenceSource: 'in_cloud', model: CLOUD_MODEL } })
++    expect(sdk.modelParams).toHaveLength(2)
++    expect(sdk.modelParams[1]).toMatchObject({ mode: 'only_in_cloud', inCloudParams: { model: CLOUD_MODEL } })
++  })
++
++  it('does not wait for a model download that is still running', async () => {
++    sdk.initializeDeviceModel.mockImplementationOnce(() => new Promise<undefined>(() => undefined))
++    respond(JSON.stringify(OUTPUT), 'in_cloud')
++    expect(await extractor().extract(INPUT)).toMatchObject({ ok: true })
++  })
++
++  it('a failed model download does not block suggestions', async () => {
+     sdk.initializeDeviceModel.mockRejectedValueOnce(new Error('download failed'))
+-    expect(await extractor().extract(INPUT)).toEqual({ ok: false, reason: 'unavailable' })
++    respond(JSON.stringify(OUTPUT), 'in_cloud')
++    expect(await extractor().extract(INPUT)).toMatchObject({ ok: true })
++  })
++
++  it('the on-device schema allows null in standard JSON Schema', () => {
++    for (const field of Object.values(onDeviceResponseSchema.properties)) expect(field.type).toContain('null')
++    expect(onDeviceResponseSchema.properties.severity.enum).toContain(null)
++    expect(JSON.stringify(onDeviceResponseSchema)).not.toContain('nullable')
+   })
+ 
+   it('no answer within the timeout -> timeout, and the request is aborted', async () => {
+diff --git a/src/services/ai/firebaseExtractor.ts b/src/services/ai/firebaseExtractor.ts
+index 7a15c6a..d1dbfd4 100644
+--- a/src/services/ai/firebaseExtractor.ts
++++ b/src/services/ai/firebaseExtractor.ts
+@@ -3,7 +3,7 @@
+  * design 5A, D7). API details: docs/ai-logic-notes.md.
+  */
+ import type { FirebaseApp } from 'firebase/app'
+-import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, InferenceSource, Schema, type GenerativeModel } from 'firebase/ai'
++import { AIError, getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, InferenceSource, Schema, type GenerativeModel } from 'firebase/ai'
+ import { incidentTypeSchema, inferenceSourceSchema, severitySchema } from '../../schemas/incident'
+ import { validateExtraction } from './extraction'
+ import { buildExtractionPrompt } from './prompt'
+@@ -15,7 +15,7 @@ export const CLOUD_MODEL = 'gemini-3.5-flash-lite'
+ export const ON_DEVICE_MODEL = 'chrome-built-in'
+ export const EXTRACTION_TIMEOUT_MS = 15_000
+ 
+-/** Response schema for both the cloud model and the on-device model. All fields required, null when not stated. */
++/** Response schema for the cloud model. All fields required, null when not stated. */
+ export const extractionResponseSchema = Schema.object({
+   properties: {
+     incidentType: Schema.enumString({ enum: [...incidentTypeSchema.options], nullable: true }),
+@@ -25,6 +25,33 @@ export const extractionResponseSchema = Schema.object({
+   },
+ })
+ 
++/**
++ * The same shape for the on-device model, as standard JSON Schema. Chrome's
++ * Prompt API reads JSON Schema, which has no `nullable` keyword (the `Schema`
++ * helper above emits it), so null is listed as a type.
++ */
++export const onDeviceResponseSchema = {
++  type: 'object',
++  additionalProperties: false,
++  required: ['incidentType', 'severity', 'occurredAt', 'locationNote'],
++  properties: {
++    incidentType: { type: ['string', 'null'], enum: [...incidentTypeSchema.options, null] },
++    severity: { type: ['string', 'null'], enum: [...severitySchema.options, null] },
++    occurredAt: { type: ['string', 'null'], description: 'ISO 8601 date-time with offset, or null' },
++    locationNote: { type: ['string', 'null'], description: 'Words from the report, or null' },
++  },
++}
++
++/**
++ * The app sends English text only. The SDK's default also asks for image
++ * input, which can make the on-device model report itself unavailable on a
++ * browser that supports text.
++ */
++const onDeviceCreateOptions = {
++  expectedInputs: [{ type: 'text' as const, languages: ['en'] }],
++  expectedOutputs: [{ type: 'text' as const, languages: ['en'] }],
++}
++
+ export interface ExtractorOptions {
+   now?: () => Date
+   timeoutMs?: number
+@@ -37,19 +64,32 @@ export function createFirebaseIncidentExtractor(app: FirebaseApp, options: Extra
+   const now = options.now ?? (() => new Date())
+   const timeoutMs = options.timeoutMs ?? EXTRACTION_TIMEOUT_MS
+   const isOnline = options.isOnline ?? (() => navigator.onLine)
+-  let model: GenerativeModel | null = null
++  let hybridModel: GenerativeModel | null = null
++  let cloudModel: GenerativeModel | null = null
++
++  const ai = () => getAI(app, { backend: new GoogleAIBackend() })
++  const inCloudParams = {
++    model: CLOUD_MODEL,
++    generationConfig: { responseMimeType: 'application/json', responseSchema: extractionResponseSchema },
++  }
+ 
+   // Created on first use, so the app starts even if AI Logic is not set up.
+   const getModel = (): GenerativeModel => {
+-    model ??= getGenerativeModel(getAI(app, { backend: new GoogleAIBackend() }), {
++    hybridModel ??= getGenerativeModel(ai(), {
+       mode: InferenceMode.PREFER_ON_DEVICE,
+-      inCloudParams: {
+-        model: CLOUD_MODEL,
+-        generationConfig: { responseMimeType: 'application/json', responseSchema: extractionResponseSchema },
++      inCloudParams,
++      onDeviceParams: {
++        createOptions: { ...onDeviceCreateOptions },
++        promptOptions: { responseConstraint: onDeviceResponseSchema },
+       },
+-      onDeviceParams: { promptOptions: { responseConstraint: extractionResponseSchema } },
+     })
+-    return model
++    return hybridModel
++  }
++
++  /** Used only when the on-device model fails: PREFER_ON_DEVICE does not retry in the cloud. */
++  const getCloudModel = (): GenerativeModel => {
++    cloudModel ??= getGenerativeModel(ai(), { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams })
++    return cloudModel
+   }
+ 
+   const failure = (reason: ExtractionFailure): ExtractionResult => ({ ok: false, reason })
+@@ -63,10 +103,21 @@ export function createFirebaseIncidentExtractor(app: FirebaseApp, options: Extra
+       let timer: ReturnType<typeof setTimeout> | undefined
+       try {
+         const m = getModel()
++        const requestOptions = { timeout: timeoutMs, signal: controller.signal }
+         const call = (async () => {
+-          // Starts a device model download if one is possible; returns at once otherwise.
+-          await m.initializeDeviceModel()
+-          return m.generateContent(prompt.text, { timeout: timeoutMs, signal: controller.signal })
++          // Starts a device model download if one is possible. Not awaited: the
++          // SDK resolves only when the download ends, which can take minutes,
++          // and until then PREFER_ON_DEVICE answers from the cloud. Called
++          // here so it still counts as part of the user's click.
++          void m.initializeDeviceModel().catch(() => undefined)
++          try {
++            return await m.generateContent(prompt.text, requestOptions)
++          } catch (error) {
++            // Cloud failures arrive as AIError. Anything else came from the
++            // browser's on-device model, so ask the cloud model once.
++            if (error instanceof AIError || controller.signal.aborted) throw error
++            return getCloudModel().generateContent(prompt.text, requestOptions)
++          }
+         })()
+         const timeout = new Promise<never>((_, reject) => {
+           timer = setTimeout(() => reject(new Timeout()), timeoutMs)
